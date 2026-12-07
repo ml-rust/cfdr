@@ -3,9 +3,13 @@ name = "cfdr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Pure-Rust continuum fluid dynamics and aerodynamics: 1D pressurized pipe networks and MOC water hammer, 3D Vortex Lattice Method, and D3Q19/D3Q7 Lattice Boltzmann Method"
+description = "Pure-Rust fluid dynamics and aerodynamics: pressurized pipe/piston networks, wing VLM, and GPU Lattice Boltzmann CFD"
 license = "Apache-2.0"
 repository = "https://github.com/ml-rust/cfdr"
+homepage = "https://github.com/ml-rust/cfdr"
+readme = "README.md"
+keywords = ["cfd", "fluid-dynamics", "aerodynamics", "lbm", "hydraulics"]
+categories = ["science", "simulation", "mathematics"]
 
 [dependencies]
 numr = { version = "1.1", default-features = false }
