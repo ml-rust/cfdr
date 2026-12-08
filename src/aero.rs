@@ -3,10 +3,12 @@
 
 use std::f64::consts::PI;
 
+use numr::dtype::DType;
+use numr::prelude::{CpuDevice, CpuRuntime, LinalgOps, Runtime, RuntimeClient};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CfdError, Result};
-use crate::linalg::solve_dense;
+use crate::linalg::solve_dense_on;
 
 /// 2D point on an airfoil section (normalized chord coordinates `x in [0, 1]`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -284,7 +286,8 @@ pub fn solve_wing_vlm(
     solve_wing_vlm_with_mesh(wing, alpha_deg, airspeed_m_s, rho_kg_m3, 12, 4)
 }
 
-/// Solves 3D inviscid lifting flow over a [`WingPlanform`] with explicit lattice resolution.
+/// Solves 3D inviscid lifting flow over a [`WingPlanform`] with explicit lattice resolution
+/// on CPU in `DType::F64`.
 pub fn solve_wing_vlm_with_mesh(
     wing: &WingPlanform,
     alpha_deg: f64,
@@ -293,6 +296,40 @@ pub fn solve_wing_vlm_with_mesh(
     n_span_per_half: usize,
     n_chord: usize,
 ) -> Result<VlmResult> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    solve_wing_vlm_with_client(
+        &client,
+        wing,
+        alpha_deg,
+        airspeed_m_s,
+        rho_kg_m3,
+        n_span_per_half,
+        n_chord,
+        DType::F64,
+    )
+}
+
+/// Solves 3D inviscid lifting flow over a [`WingPlanform`] with explicit lattice resolution
+/// on any `numr` runtime (`CPU`, `CUDA`, `WGPU`) in `DType::F64` or `DType::F32`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_wing_vlm_with_client<R, C>(
+    client: &C,
+    wing: &WingPlanform,
+    alpha_deg: f64,
+    airspeed_m_s: f64,
+    rho_kg_m3: f64,
+    n_span_per_half: usize,
+    n_chord: usize,
+    dtype: DType,
+) -> Result<VlmResult>
+where
+    R: Runtime<DType = DType>,
+    C: RuntimeClient<R> + LinalgOps<R>,
+{
+    if !matches!(dtype, DType::F64 | DType::F32) {
+        return Err(CfdError::UnsupportedDType(dtype));
+    }
     if wing.span_m <= 0.0 || wing.root_chord_m <= 0.0 || wing.tip_chord_m <= 0.0 {
         return Err(CfdError::InvalidParameter(
             "wing span and chords must be > 0",
@@ -411,7 +448,7 @@ pub fn solve_wing_vlm_with_mesh(
         }
     }
 
-    let gammas = solve_dense(&aic, &rhs, n_panels)?;
+    let gammas = solve_dense_on(client, &aic, &rhs, n_panels, dtype)?;
 
     // Integrate lift, pitching moment about root quarter-chord, and strip circulations.
     let x_ref = 0.25 * wing.root_chord_m;
@@ -476,4 +513,34 @@ pub fn solve_wing_vlm_with_mesh(
         lift_n: total_lift_n,
         spanwise_cl,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vlm_with_client_f64_and_f32_agree() -> Result<()> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let wing = WingPlanform {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
+            twist_deg: 0.0,
+        };
+
+        let res_f64 =
+            solve_wing_vlm_with_client(&client, &wing, 5.0, 50.0, 1.225, 6, 2, DType::F64)?;
+        let res_f32 =
+            solve_wing_vlm_with_client(&client, &wing, 5.0, 50.0, 1.225, 6, 2, DType::F32)?;
+
+        assert!((res_f64.cl - res_f32.cl).abs() < 1e-4);
+        assert!((res_f64.cd_induced - res_f32.cd_induced).abs() < 1e-4);
+        assert!((res_f64.cm_pitch - res_f32.cm_pitch).abs() < 1e-4);
+        assert!((res_f64.lift_n - res_f32.lift_n).abs() / res_f64.lift_n < 1e-4);
+        Ok(())
+    }
 }

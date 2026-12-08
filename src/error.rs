@@ -1,5 +1,6 @@
 //! Error types for `cfdr`.
 
+use numr::dtype::DType;
 use thiserror::Error;
 
 /// Result type returned by `cfdr` solvers and utilities.
@@ -26,6 +27,14 @@ pub enum CfdError {
         /// Number of iterations executed.
         iterations: usize,
     },
+
+    /// Tensor dtype is not supported by this solver (expected `F64` or `F32`).
+    #[error("unsupported tensor dtype: {0:?} (expected F64 or F32)")]
+    UnsupportedDType(DType),
+
+    /// Tensor shape or dtype mismatch between operands.
+    #[error("tensor shape/dtype mismatch: {0}")]
+    ShapeMismatch(&'static str),
 
     /// Dense linear system solve failed in `numr`.
     #[error("linear solve error: {0}")]

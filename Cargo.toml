@@ -16,6 +16,12 @@ numr = { version = "1.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2.0"
 
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon"]
+cuda = ["numr/cuda"]
+wgpu = ["numr/wgpu"]
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

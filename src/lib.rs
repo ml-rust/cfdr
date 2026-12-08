@@ -14,17 +14,19 @@
 pub mod aero;
 pub mod error;
 pub mod lbm;
-mod linalg;
+pub mod linalg;
 pub mod network;
 
 pub use aero::{
     AirfoilPoint, AirfoilProfile, VlmResult, WingPlanform, naca4_profile, solve_wing_vlm,
+    solve_wing_vlm_with_client, solve_wing_vlm_with_mesh,
 };
 pub use error::{CfdError, Result};
 pub use lbm::{
     LBM_D3Q19_PULL_WGSL, LbmConfig, LbmGrid, LbmResult, ThermalChannelConfig, ThermalChannelResult,
-    solve_thermal_channel_lbm,
+    lbm_macroscopic_moments_tensor, solve_thermal_channel_lbm,
 };
+pub use linalg::{solve_dense, solve_dense_on, solve_dense_tensor};
 pub use network::{
     HydraulicPistonPort, NetworkNode, NetworkSolution, OrificeValve, PipeNetwork, PipeSegment,
     WaterHammerConfig, WaterHammerResult, colebrook_white_friction_factor, simulate_water_hammer,

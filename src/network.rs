@@ -4,10 +4,12 @@
 
 use std::f64::consts::PI;
 
+use numr::dtype::DType;
+use numr::prelude::{CpuDevice, CpuRuntime, LinalgOps, Runtime, RuntimeClient};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CfdError, Result};
-use crate::linalg::solve_dense;
+use crate::linalg::solve_dense_on;
 
 /// Default liquid water density at 20 °C (kg/m³).
 pub const DEFAULT_WATER_DENSITY_KG_M3: f64 = 998.2;
@@ -232,8 +234,30 @@ impl PipeNetwork {
         }
     }
 
-    /// Solves the steady-state pressurized network via the Todini-Pilati Global Gradient Algorithm.
+    /// Solves the steady-state pressurized network via the Todini-Pilati Global Gradient Algorithm
+    /// on CPU in `DType::F64`.
     pub fn solve_steady(&self, tolerance: f64, max_iterations: usize) -> Result<NetworkSolution> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        self.solve_steady_with_client(&client, tolerance, max_iterations, DType::F64)
+    }
+
+    /// Solves the steady-state pressurized network via the Todini-Pilati Global Gradient Algorithm
+    /// on any `numr` runtime (`CPU`, `CUDA`, `WGPU`) in `DType::F64` or `DType::F32`.
+    pub fn solve_steady_with_client<R, C>(
+        &self,
+        client: &C,
+        tolerance: f64,
+        max_iterations: usize,
+        dtype: DType,
+    ) -> Result<NetworkSolution>
+    where
+        R: Runtime<DType = DType>,
+        C: RuntimeClient<R> + LinalgOps<R>,
+    {
+        if !matches!(dtype, DType::F64 | DType::F32) {
+            return Err(CfdError::UnsupportedDType(dtype));
+        }
         self.validate_topology(tolerance, max_iterations)?;
 
         let n_nodes = self.nodes.len();
@@ -362,7 +386,7 @@ impl PipeNetwork {
                     }
                 }
 
-                let dh = solve_dense(&m_mat, &rhs, n_junc)?;
+                let dh = solve_dense_on(client, &m_mat, &rhs, n_junc, dtype)?;
 
                 // Compute dQ = -D^{-1} * (r_energy + A^T * dH).
                 let mut dq = vec![0.0; n_links];
@@ -732,4 +756,72 @@ pub fn simulate_water_hammer(config: &WaterHammerConfig) -> Result<WaterHammerRe
         peak_pressure_rise_pa,
         joukowsky_pressure_rise_pa,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_steady_with_client_f64_and_f32_agree() -> Result<()> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        let mut net = PipeNetwork::new();
+        net.nodes = vec![
+            NetworkNode::FixedHead {
+                head_m: 50.0,
+                elevation_m: 0.0,
+            },
+            NetworkNode::Junction {
+                elevation_m: 1.0,
+                demand_m3_s: 0.02,
+            },
+            NetworkNode::Junction {
+                elevation_m: 0.5,
+                demand_m3_s: 0.015,
+            },
+        ];
+        net.pipes = vec![
+            PipeSegment {
+                from: 0,
+                to: 1,
+                length_m: 200.0,
+                diameter_m: 0.2,
+                roughness_m: 4.5e-5,
+                minor_loss_k: 0.3,
+            },
+            PipeSegment {
+                from: 1,
+                to: 2,
+                length_m: 180.0,
+                diameter_m: 0.15,
+                roughness_m: 4.5e-5,
+                minor_loss_k: 0.2,
+            },
+            PipeSegment {
+                from: 0,
+                to: 2,
+                length_m: 250.0,
+                diameter_m: 0.18,
+                roughness_m: 4.5e-5,
+                minor_loss_k: 0.2,
+            },
+        ];
+
+        let sol_f64 = net.solve_steady_with_client(&client, 1e-10, 100, DType::F64)?;
+        let sol_f32 = net.solve_steady_with_client(&client, 1e-6, 100, DType::F32)?;
+
+        for (h64, h32) in sol_f64.heads_m.iter().zip(sol_f32.heads_m.iter()) {
+            assert!((h64 - h32).abs() < 1e-5);
+        }
+        for (q64, q32) in sol_f64
+            .pipe_flows_m3_s
+            .iter()
+            .zip(sol_f32.pipe_flows_m3_s.iter())
+        {
+            assert!((q64 - q32).abs() < 1e-5);
+        }
+        Ok(())
+    }
 }

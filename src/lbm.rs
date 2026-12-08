@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use numr::dtype::DType;
+use numr::prelude::{BinaryOps, MatmulOps, Runtime, RuntimeClient, Tensor};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CfdError, Result};
@@ -412,6 +414,142 @@ impl LbmGrid {
             steps_completed: self.steps_completed,
         }
     }
+
+    /// Exports the D3Q19 distribution functions `f` as a `[19, nz, ny, nx]` tensor on any
+    /// `numr` runtime (`CPU`, `CUDA`, `WGPU`) in `DType::F64` or `DType::F32`.
+    pub fn distributions_tensor<R>(&self, dtype: DType, device: &R::Device) -> Result<Tensor<R>>
+    where
+        R: Runtime<DType = DType>,
+    {
+        let shape = [D3Q19_Q, self.nz, self.ny, self.nx];
+        match dtype {
+            DType::F64 => Tensor::<R>::from_slice(&self.f_curr, &shape, device)
+                .map_err(|err| CfdError::LinearSolve(err.to_string())),
+            DType::F32 => {
+                let f32_buf: Vec<f32> = self.f_curr.iter().map(|&v| v as f32).collect();
+                Tensor::<R>::from_slice(&f32_buf, &shape, device)
+                    .map_err(|err| CfdError::LinearSolve(err.to_string()))
+            }
+            other => Err(CfdError::UnsupportedDType(other)),
+        }
+    }
+}
+
+/// Computes D3Q19 macroscopic density `rho` and Guo-forced velocity `u = (C @ f + 0.5 * F) / rho`
+/// on any `numr` runtime (`CPU`, `CUDA`, `WGPU`) in `DType::F64` or `DType::F32`.
+///
+/// - `distributions`: D3Q19 distribution tensor of shape `[19, N]` or `[19, nz, ny, nx]`.
+/// - `body_force`: Uniform Guo body force density `[fx, fy, fz]` in lattice units.
+///
+/// Returns `(density, velocity)` with shapes `([N], [3, N])` for 2D input or
+/// `([nz, ny, nx], [3, nz, ny, nx])` for 4D input, on the same runtime and dtype.
+pub fn lbm_macroscopic_moments_tensor<R, C>(
+    client: &C,
+    distributions: &Tensor<R>,
+    body_force: [f64; 3],
+) -> Result<(Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    C: RuntimeClient<R> + MatmulOps<R> + BinaryOps<R>,
+{
+    let dtype = distributions.dtype();
+    if !matches!(dtype, DType::F64 | DType::F32) {
+        return Err(CfdError::UnsupportedDType(dtype));
+    }
+    if body_force.iter().any(|v| !v.is_finite()) {
+        return Err(CfdError::InvalidParameter(
+            "body_force components must be finite",
+        ));
+    }
+
+    let shape = distributions.shape();
+    let (n_cells, spatial_dims): (usize, Vec<usize>) = match shape {
+        [q, n] if *q == D3Q19_Q && *n > 0 => (*n, vec![*n]),
+        [q, nz, ny, nx] if *q == D3Q19_Q && *nz > 0 && *ny > 0 && *nx > 0 => {
+            (nz * ny * nx, vec![*nz, *ny, *nx])
+        }
+        _ => {
+            return Err(CfdError::ShapeMismatch(
+                "distributions tensor must have shape [19, N] or [19, nz, ny, nx] with non-zero dims",
+            ));
+        }
+    };
+
+    let f_2d = distributions
+        .reshape(&[D3Q19_Q, n_cells])
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+
+    let device = client.device();
+    let ones_f64 = [1.0_f64; D3Q19_Q];
+    let mut c_f64 = [0.0_f64; 3 * D3Q19_Q];
+    for (dir, c) in D3Q19_C.iter().enumerate() {
+        c_f64[dir] = f64::from(c[0]);
+        c_f64[D3Q19_Q + dir] = f64::from(c[1]);
+        c_f64[2 * D3Q19_Q + dir] = f64::from(c[2]);
+    }
+    let half_force_f64 = [
+        0.5 * body_force[0],
+        0.5 * body_force[1],
+        0.5 * body_force[2],
+    ];
+
+    let (ones_t, c_t, half_force_t, eps_t) = match dtype {
+        DType::F64 => (
+            Tensor::<R>::from_slice(&ones_f64, &[1, D3Q19_Q], device)
+                .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+            Tensor::<R>::from_slice(&c_f64, &[3, D3Q19_Q], device)
+                .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+            Tensor::<R>::from_slice(&half_force_f64, &[3, 1], device)
+                .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+            Tensor::<R>::from_slice(&[1e-12_f64], &[1, 1], device)
+                .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+        ),
+        DType::F32 => {
+            let ones_f32 = [1.0_f32; D3Q19_Q];
+            let c_f32 = c_f64.map(|v| v as f32);
+            let half_force_f32 = half_force_f64.map(|v| v as f32);
+            (
+                Tensor::<R>::from_slice(&ones_f32, &[1, D3Q19_Q], device)
+                    .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+                Tensor::<R>::from_slice(&c_f32, &[3, D3Q19_Q], device)
+                    .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+                Tensor::<R>::from_slice(&half_force_f32, &[3, 1], device)
+                    .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+                Tensor::<R>::from_slice(&[1e-12_f32], &[1, 1], device)
+                    .map_err(|err| CfdError::LinearSolve(err.to_string()))?,
+            )
+        }
+        other => return Err(CfdError::UnsupportedDType(other)),
+    };
+
+    let rho_2d = client
+        .matmul(&ones_t, &f_2d)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+    let momentum = client
+        .matmul(&c_t, &f_2d)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+    let momentum_corr = client
+        .add(&momentum, &half_force_t)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+    let rho_safe = client
+        .maximum(&rho_2d, &eps_t)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+    let vel_2d = client
+        .div(&momentum_corr, &rho_safe)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+
+    let mut vel_shape = Vec::with_capacity(spatial_dims.len() + 1);
+    vel_shape.push(3);
+    vel_shape.extend_from_slice(&spatial_dims);
+
+    let rho_out = rho_2d
+        .reshape(&spatial_dims)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+    let vel_out = vel_2d
+        .reshape(&vel_shape)
+        .map_err(|err| CfdError::LinearSolve(err.to_string()))?;
+
+    Ok((rho_out, vel_out))
 }
 
 fn wrap_axis(coord: i32, size: usize, periodic: bool) -> Option<usize> {
@@ -589,4 +727,64 @@ pub fn solve_thermal_channel_lbm(config: ThermalChannelConfig) -> Result<Thermal
         temperature,
         steps_completed: config.n_steps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use numr::prelude::{CpuDevice, CpuRuntime};
+
+    use super::*;
+
+    #[test]
+    fn lbm_moments_tensor_f64_and_f32_match_cpu_extract() -> Result<()> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let body_force = [1.0e-4, 0.0, 0.0];
+
+        let mut grid = LbmGrid::new(LbmConfig {
+            dims: [3, 4, 2],
+            periodic: [true, false, true],
+            viscosity: 0.1,
+            body_force,
+            initial_density: 1.0,
+            n_steps: 20,
+        })?;
+        let res = grid.run(20);
+        let n_cells = 3 * 4 * 2;
+
+        // F64 check
+        let f_f64 = grid.distributions_tensor::<CpuRuntime>(DType::F64, &device)?;
+        assert_eq!(f_f64.shape(), [D3Q19_Q, 2, 4, 3]);
+        let (rho_f64, vel_f64) = lbm_macroscopic_moments_tensor(&client, &f_f64, body_force)?;
+        assert_eq!(rho_f64.dtype(), DType::F64);
+        assert_eq!(rho_f64.shape(), [2, 4, 3]);
+        assert_eq!(vel_f64.shape(), [3, 2, 4, 3]);
+        let rho_vals_f64 = rho_f64.to_vec::<f64>();
+        let vel_vals_f64 = vel_f64.to_vec::<f64>();
+        for idx in 0..n_cells {
+            assert!((rho_vals_f64[idx] - res.density[idx]).abs() < 1e-12);
+            assert!((vel_vals_f64[idx] - res.velocity[idx][0]).abs() < 1e-12);
+            assert!((vel_vals_f64[n_cells + idx] - res.velocity[idx][1]).abs() < 1e-12);
+            assert!((vel_vals_f64[2 * n_cells + idx] - res.velocity[idx][2]).abs() < 1e-12);
+        }
+
+        // F32 check
+        let f_f32 = grid.distributions_tensor::<CpuRuntime>(DType::F32, &device)?;
+        assert_eq!(f_f32.dtype(), DType::F32);
+        let (rho_f32, vel_f32) = lbm_macroscopic_moments_tensor(&client, &f_f32, body_force)?;
+        assert_eq!(rho_f32.dtype(), DType::F32);
+        assert_eq!(vel_f32.dtype(), DType::F32);
+        let rho_vals_f32 = rho_f32.to_vec::<f32>();
+        let vel_vals_f32 = vel_f32.to_vec::<f32>();
+        for idx in 0..n_cells {
+            assert!((f64::from(rho_vals_f32[idx]) - res.density[idx]).abs() < 1e-5);
+            assert!((f64::from(vel_vals_f32[idx]) - res.velocity[idx][0]).abs() < 1e-5);
+            assert!((f64::from(vel_vals_f32[n_cells + idx]) - res.velocity[idx][1]).abs() < 1e-5);
+            assert!(
+                (f64::from(vel_vals_f32[2 * n_cells + idx]) - res.velocity[idx][2]).abs() < 1e-5
+            );
+        }
+
+        Ok(())
+    }
 }
